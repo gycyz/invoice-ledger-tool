@@ -28,6 +28,11 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+# A2：双击 exe 时先给一声提示。pandas/openpyxl 首次导入约 10 秒，
+# 没有反馈会被当成卡死并强关窗口。只在打包后的 exe 里打印，命令行调用保持安静。
+if (getattr(sys, "frozen", False) and sys.stdout is not None
+        and not any(a in sys.argv for a in ("--version", "--quiet"))):
+    print("正在加载组件（首次约 10 秒，请稍等）…", flush=True)
 import pandas as pd
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
@@ -101,6 +106,32 @@ EXPENSE_RULES = [
 
 MONEY_FMT = "#,##0.00"
 
+APP_VERSION = "1.2.0"
+
+
+def app_base() -> Path:
+    """程序根目录：打包成 exe 后是 exe 所在目录，源码运行时是项目根目录。"""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+def unique_dir(base: Path) -> Path:
+    """同一天跑多次时不要覆盖上次结果：2026-11-27 → 2026-11-27_2 → _3 …"""
+    if not base.exists():
+        return base
+    try:
+        has_content = any(True for _ in base.iterdir())
+    except OSError:
+        has_content = True
+    if not has_content:
+        return base
+    for i in range(2, 1000):
+        cand = base.with_name(f"{base.name}_{i}")
+        if not cand.exists():
+            return cand
+    return base.with_name(f"{base.name}_{datetime.now():%H%M%S}")
+
 
 # ---------------------------------------------------------------- 读取
 def read_sheet(path: Path, sheet: str) -> pd.DataFrame:
@@ -173,7 +204,12 @@ def detect_sheets(path: Path) -> dict:
 def load_all(path: Path) -> dict:
     sheets = detect_sheets(path)
     if "detail" not in sheets:
-        raise SystemExit(f"没找到「信息汇总」sheet，实际 sheet：{pd.ExcelFile(path).sheet_names}")
+        names = pd.ExcelFile(path).sheet_names
+        raise SystemExit(
+            "这张表里没找到「信息汇总」sheet。\n"
+             "本工具要吃的是电子税务局「全量发票查询」导出的 xlsx（含 信息汇总/发票基础信息 等 sheet）；\n"
+             "自己整理的台账或别的系统导出的表，结构不一样，跑不了。\n"
+             f"（这张表实际的 sheet：{'、'.join(names)}）")
     data = {"sheets": sheets}
     for kind, name in sheets.items():
         try:
@@ -848,14 +884,21 @@ def main(argv=None):
     ap.add_argument("--out", default=None, help="输出目录，默认 产物/日期")
     ap.add_argument("--start", default=None, help="统计起始日 YYYY-MM-DD")
     ap.add_argument("--end", default=None, help="统计截止日 YYYY-MM-DD（含当天）")
+    ap.add_argument("--version", action="version", version=f"发票台账工具 {APP_VERSION}")
+    ap.add_argument("--force", action="store_true",
+                    help="允许写入已存在的输出目录（默认自动换到 目录_2、_3…，不覆盖上次结果）")
     args = ap.parse_args(argv)
 
-    root = Path(__file__).resolve().parent.parent
+    root = app_base()
     src = Path(args.source) if args.source else root / "原始数据"
+    if not src.exists():
+        raise SystemExit(
+            f"没找到输入目录：{src}\n"
+            "把电子税务局导出的 xlsx 放进「原始数据」文件夹，与本程序放在同一层，再运行。")
     if src.is_dir():
         files = sorted(src.glob("*.xlsx"), key=lambda p: p.stat().st_mtime, reverse=True)
         if not files:
-            raise SystemExit(f"目录里没有 xlsx：{src}")
+            raise SystemExit(f"「原始数据」文件夹里没有 xlsx：{src}")
         src = files[0]
     if not src.exists():
         raise SystemExit(f"文件不存在：{src}")
@@ -864,6 +907,19 @@ def main(argv=None):
     detail, dropped_detail = drop_total_rows(data["detail"])
     if dropped_detail:
         print(f"[info] 明细表剔除合计行/小计行 {dropped_detail} 行")
+    # A5 结构预检：宁可在这里说人话，也不要抛 pandas 的 KeyError 让甲方一脸茫然
+    if detail is None or detail.empty:
+        raise SystemExit(
+            "这张表里没有明细行。可能原因：\n"
+            "① 「信息汇总」sheet 是空的\n"
+            "② 导出时只勾了汇总、没勾明细\n"
+            "重新从电子税务局导出「全量发票查询」，把 xlsx 整份给我就行。")
+    if pick(detail, "价税合计") is None:
+        raise SystemExit(
+            "这张表里找不到「价税合计」列。\n"
+            "本工具认的是电子税务局「全量发票查询」导出的原表，不是自己改过列名的表；\n"
+            "如果列名被改过，把原表发我，我按你的版本改一版。")
+
     inv = build_invoices(detail)
     travel = build_travel(data, inv)
     issues = run_checks(data, inv, detail, args.start, args.end)
@@ -880,8 +936,11 @@ def main(argv=None):
             "total": round(to_num(pick(b, "价税合计")).fillna(0).sum(), 2),
         })
 
-    out = Path(args.out) if args.out else root / "产物" / datetime.now().strftime("%Y-%m-%d")
+    base_out = Path(args.out) if args.out else root / "产物" / datetime.now().strftime("%Y-%m-%d")
+    out = base_out if args.force else unique_dir(base_out)
     out.mkdir(parents=True, exist_ok=True)
+    if out != base_out:
+        print(f"[info] 目标目录已有内容，本次输出到 {out}（不覆盖上次结果；要覆盖加 --force）")
 
     period = f"{args.start or '不限'} ~ {args.end or '不限'}"
     if not args.start and not args.end and inv["开票日期"].notna().any():
@@ -917,4 +976,25 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    code = 0
+    try:
+        code = main()
+    except SystemExit as exc:
+        if isinstance(exc.code, int):
+            code = exc.code
+        else:
+            print(exc.code)
+            code = 1
+    except Exception:  # noqa: BLE001
+        import traceback
+        traceback.print_exc()
+        code = 1
+        print("\n出错了：把上面的报错整段截图发给开发者即可定位。")
+    # 双击 exe 运行时窗口会立刻关闭，停一下让人看清结果；重定向/管道调用时不停
+    if (getattr(sys, "frozen", False) and "--no-pause" not in sys.argv
+            and sys.stdin and sys.stdin.isatty() and sys.stdout and sys.stdout.isatty()):
+        try:
+            input("\n按回车键退出...")
+        except (EOFError, KeyboardInterrupt):
+            pass
+    sys.exit(code)
